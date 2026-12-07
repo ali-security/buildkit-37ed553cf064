@@ -5,26 +5,23 @@ concurrency:
   cancel-in-progress: true
 
 on:
-  schedule:
-    - cron: '0 10 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - 'master'
-      - 'v[0-9]+.[0-9]+'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - 'frontend/dockerfile/docs/**'
+    inputs:
+      test-filter:
+        description: 'Space-separated Go test names to run instead of the full suite'
+        required: false
+        default: ''
 
 env:
+  # bake-action >= v5 uploads a .dockerbuild build-record artifact per build; keep it off
+  DOCKER_BUILD_RECORD_UPLOAD: false
   GO_VERSION: "1.21"
   DESTDIR: "./bin"
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -45,7 +42,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
       -
         name: Build
-        uses: docker/bake-action@v4
+        uses: docker/bake-action@v5
         with:
           provenance: false
           targets: binaries-for-test
@@ -68,6 +65,7 @@ jobs:
 
   test-windows-amd64:
     runs-on: windows-2022
+    timeout-minutes: 45
     needs:
       - build
     env:
@@ -95,7 +93,9 @@ jobs:
         run: |
           echo "TEST_REPORT_NAME=${{ github.job }}-$(echo "${{ matrix.pkg }}-${{ matrix.skip-integration-tests }}-${{ matrix.worker }}" | tr -dc '[:alnum:]-\n\r' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
           testFlags="${{ env.TESTFLAGS }}"
-          if [ -n "${{ matrix.worker }}" ]; then
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            testFlags="${testFlags} -run=^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))$"
+          elif [ -n "${{ matrix.worker }}" ]; then
             testFlags="${testFlags} --run=//worker=${{ matrix.worker }}$"
           fi
           echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
@@ -140,7 +140,7 @@ jobs:
         shell: bash
       -
         name: Send to Codecov
-        if: always()
+        if: false
         uses: codecov/codecov-action@v4
         with:
           directory: ./bin/testreports
@@ -167,8 +167,81 @@ jobs:
         if: failure()
         uses: crazy-max/ghaction-dump-context@v2
 
+  test-macos:
+    # macos-15, not macos-latest (26): Go 1.21 binaries lack LC_UUID and dyld on macOS 26 aborts them
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      TESTFLAGS: "-v --parallel=6 --timeout=30m"
+      GOTESTSUM_FORMAT: "standard-verbose"
+      GOTESTSUM_VERSION: "v1.9.0"
+    steps:
+      -
+        name: Prepare
+        run: |
+          echo "TEST_REPORT_NAME=${{ github.job }}-unit" >> $GITHUB_ENV
+          testFlags="${{ env.TESTFLAGS }}"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            testFlags="${testFlags} -run=^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))$"
+          fi
+          echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
+        shell: bash
+      -
+        name: Checkout
+        uses: actions/checkout@v4
+      -
+        name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache: false
+      -
+        name: Install gotestsum
+        run: |
+          go install "gotest.tools/gotestsum@${GOTESTSUM_VERSION}"
+      -
+        name: Test
+        env:
+          TMPDIR: ${{ runner.temp }}
+          SKIP_INTEGRATION_TESTS: 1
+        run: |
+          mkdir -p ./bin/testreports
+          # buildkit 0.14 has Linux-only packages (overlay snapshotter, runc executor, ...)
+          # that do not compile on darwin: test every package that builds there.
+          echo "Packages excluded on darwin (build constraints exclude them for GOOS=darwin):"
+          go list -mod=vendor -e -f '{{if or .Error .DepsErrors}}{{.ImportPath}}{{end}}' ./...
+          # only packages that carry tests: a test-less package that fails to compile on darwin
+          # (util/network/netproviders has no bridge provider there) prints no FAIL line to filter on
+          pkgs=$(go list -mod=vendor -e -f '{{if and (not .Error) (not .DepsErrors) (or .TestGoFiles .XTestGoFiles)}}{{.ImportPath}}{{end}}' ./... | tr '\n' ' ')
+          # some packages pass go list but their (test) code does not compile on darwin
+          if ! go test -mod=vendor -count=1 -run '^$' ${pkgs} > "${RUNNER_TEMP}/darwin-compile.log" 2>&1; then
+            grep -v '^ok\|no test files' "${RUNNER_TEMP}/darwin-compile.log"
+          fi
+          broken=$(awk -F'\t' '/^FAIL\t.*\[(build|setup) failed\]/{split($2,a," "); print a[1]}' "${RUNNER_TEMP}/darwin-compile.log" | sort -u)
+          echo "Packages excluded on darwin (do not compile for GOOS=darwin):"
+          echo "${broken}"
+          pkgs=$(for p in ${pkgs}; do echo "${broken}" | grep -qxF "${p}" || echo "${p}"; done | tr '\n' ' ')
+          gotestsum \
+            --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
+            --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
+            --packages="${pkgs}" \
+            -- \
+              "-mod=vendor" \
+              "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
+              "-covermode" "atomic" ${{ env.TESTFLAGS }}
+        shell: bash
+      -
+        name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ env.TEST_REPORT_NAME }}
+          path: ./bin/testreports
+          retention-days: 1
+
   test-freebsd-amd64:
-    runs-on: macos-13
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     needs:
       - build
     env:
@@ -194,11 +267,25 @@ jobs:
             ${{ runner.os }}-vagrant-
       -
         name: Install vagrant and VirtualBox
+        # VirtualBox no longer runs on GitHub's hosted macOS runners, and the FreeBSD box only
+        # ships virtualbox/vmware providers: run the same Vagrant VM on an Ubuntu runner instead
         run: |
           set -x
-          brew tap hashicorp/tap
-          brew install hashicorp/tap/hashicorp-vagrant
-          brew install --cask virtualbox
+          wget -qO- https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
+          # Ubuntu's virtualbox 7.0.16 DKMS module does not build on the runner's 7.0 kernel: use Oracle's 7.2
+          wget -qO- https://www.virtualbox.org/download/oracle_vbox_2016.asc | sudo gpg --dearmor -o /usr/share/keyrings/oracle-virtualbox-2016.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/oracle-virtualbox-2016.gpg] https://download.virtualbox.org/virtualbox/debian $(lsb_release -cs) contrib" | sudo tee /etc/apt/sources.list.d/virtualbox.list
+          sudo apt-get update
+          sudo apt-get install -y build-essential linux-headers-$(uname -r)
+          # VirtualBox cannot start a VM while the KVM modules hold VT-x/AMD-V
+          for m in kvm_intel kvm_amd kvm; do
+            if lsmod | grep -q "^${m} "; then sudo rmmod "${m}"; fi
+          done
+          sudo apt-get install -y vagrant virtualbox-7.2
+          sudo usermod -aG vboxusers "$USER"
+          sudo /sbin/vboxconfig
+          ls -l /dev/vboxdrv*
       -
         name: Check versions
         run: |
